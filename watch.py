@@ -5,6 +5,7 @@ credentials or payment details. Stop the background process with stop.py.
 """
 
 import argparse
+import random
 import re
 import subprocess
 import sys
@@ -51,7 +52,8 @@ BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/cinema?siteNo=0013"
 KST = ZoneInfo("Asia/Seoul")
 SHOWS = [(19, "10:05"), (19, "13:10")]
 SEAT_RE = re.compile(r"^([F-J])(\d{1,2})$")
-SWITCH_INTERVAL_SECONDS = 1.0
+# Each showtime switch waits a random 0.5~1.2 s (not a fixed interval).
+SWITCH_INTERVAL_RANGE = (0.5, 1.2)
 LAST_REPORT: dict[str, tuple[str, float]] = {}
 
 
@@ -502,7 +504,7 @@ def main() -> int:
                 except (TimeoutException, NoSuchElementException, WebDriverException) as exc:
                     log(f"Screen changed or failed to load: {type(exc).__name__}: {str(exc).splitlines()[0]}")
                 if not args.once:
-                    time.sleep(max(0, SWITCH_INTERVAL_SECONDS - (time.monotonic() - started)))
+                    time.sleep(max(0, random.uniform(*SWITCH_INTERVAL_RANGE) - (time.monotonic() - started)))
             if args.once:
                 return 0
     except KeyboardInterrupt:
