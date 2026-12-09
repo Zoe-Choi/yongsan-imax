@@ -422,6 +422,13 @@ def scan_show(driver: webdriver.Chrome, day: int, start: str, dry_run: bool) -> 
     ensure_seat_page(driver, day)
     switch_show(driver, start)
     check_context(driver, day, start)
+    if not dry_run:
+        # Pre-select 일반 1명 while watching, so the grab script finds it
+        # already pressed and goes straight to the seat map.
+        try:
+            choose_adult_one(driver)
+        except (RuntimeError, NoSuchElementException, WebDriverException) as exc:
+            log(f"Dec {day} {start}: could not pre-select 일반 1명 ({type(exc).__name__}); grab will retry")
     seats = sorted(set(white_target_seats(driver, start)), key=seat_rank)
     report = ", ".join(seats) if seats else "none"
     key = f"{day} {start}"
