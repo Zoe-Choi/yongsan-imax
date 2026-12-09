@@ -1,4 +1,7 @@
-"""Watch two CGV Dune IMAX shows and stop at the payment screen.
+"""Watch CGV showtimes for free target seats and stop at the payment screen.
+
+What to watch (cinema, movie, date, times, seats) comes from config.toml;
+edit it directly or run configure.py.
 
 Run in a visible Chrome window. The user logs in; this script never handles
 credentials or payment details. Stop the background process with stop.py.
@@ -10,9 +13,11 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.request
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -33,8 +38,112 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 ROOT = Path(__file__).parent
 PROFILE = ROOT / "chrome-profile"
+CONFIG_FILE = ROOT / "config.toml"
 IS_WINDOWS = sys.platform == "win32"
+KST = ZoneInfo("Asia/Seoul")
+LAST_REPORT: dict[str, tuple[str, float]] = {}
 
+
+class ConfigError(RuntimeError):
+    """The configured cinema/movie/time cannot be found; retrying will not help."""
+
+
+# ---------------------------------------------------------------- config
+
+def parse_rows(spec: str) -> set[str]:
+    """'F-J' -> {F,G,H,I,J}; 'F,G,K' -> {F,G,K}."""
+    rows: set[str] = set()
+    for part in spec.replace(" ", "").upper().split(","):
+        if not part:
+            continue
+        if re.fullmatch(r"[A-Z]-[A-Z]", part):
+            a, b = sorted((part[0], part[2]))
+            rows.update(chr(c) for c in range(ord(a), ord(b) + 1))
+        elif re.fullmatch(r"[A-Z]", part):
+            rows.add(part)
+        else:
+            raise ValueError(f"seats.rows: cannot read {part!r} (use e.g. 'F-J' or 'F,G,H')")
+    if not rows:
+        raise ValueError("seats.rows is empty")
+    return rows
+
+
+def parse_numbers(spec: str) -> tuple[int, int]:
+    m = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", str(spec))
+    if not m:
+        raise ValueError(f"seats.numbers: cannot read {spec!r} (use e.g. '16-29')")
+    lo, hi = sorted((int(m.group(1)), int(m.group(2))))
+    return lo, hi
+
+
+@dataclass(frozen=True)
+class Config:
+    site_no: str
+    cinema: str
+    screen: str
+    showtime_filter: str
+    movie: str
+    movie_format: str
+    show_date: date
+    times: list[str]
+    rows: set[str]
+    numbers: tuple[int, int]
+    preferred_rows: list[str]
+    center: float
+    interval: tuple[float, float]
+
+    @property
+    def booking_url(self) -> str:
+        return f"https://cgv.co.kr/cnm/movieBook/cinema?siteNo={self.site_no}"
+
+    @property
+    def page_texts(self) -> tuple[str, ...]:
+        """Texts that must all be on the seat page for the right show."""
+        title = f"{self.movie}({self.movie_format})" if self.movie_format else self.movie
+        texts = [title, self.show_date.strftime("%Y.%m.%d"), self.cinema]
+        if self.screen:
+            texts.append(self.screen)
+        return tuple(texts)
+
+
+def load_config(path: Path = CONFIG_FILE) -> Config:
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    cinema, movie, show, seats, timing = (
+        raw.get(k, {}) for k in ("cinema", "movie", "show", "seats", "timing")
+    )
+    times = [str(t).strip() for t in show.get("times", [])]
+    for t in times:
+        if not re.fullmatch(r"\d{2}:\d{2}", t):
+            raise ValueError(f"show.times: {t!r} must look like 13:10")
+    if not times:
+        raise ValueError("show.times is empty")
+    numbers = parse_numbers(seats.get("numbers", "1-40"))
+    center = str(seats.get("center", "")).strip()
+    interval = (float(timing.get("interval_min", 0.5)), float(timing.get("interval_max", 1.2)))
+    cfg = Config(
+        site_no=str(cinema["site_no"]).strip(),
+        cinema=str(cinema["name"]).strip(),
+        screen=str(cinema.get("screen", "")).strip(),
+        showtime_filter=str(cinema.get("showtime_filter", "")).strip(),
+        movie=str(movie["title"]).strip(),
+        movie_format=str(movie.get("format", "")).strip(),
+        show_date=date.fromisoformat(str(show["date"]).strip()),
+        times=sorted(dict.fromkeys(times)),
+        rows=parse_rows(str(seats.get("rows", "A-Z"))),
+        numbers=numbers,
+        preferred_rows=[str(r).strip().upper() for r in seats.get("preferred_rows", []) if str(r).strip()],
+        center=float(center) if center else (numbers[0] + numbers[1]) / 2,
+        interval=(min(interval), max(interval)),
+    )
+    if not cfg.site_no.isdigit():
+        raise ValueError(f"cinema.site_no must be digits like '0013', got {cfg.site_no!r}")
+    return cfg
+
+
+CFG = load_config()
+
+
+# ---------------------------------------------------------------- browser
 
 def find_chrome() -> Path:
     if not IS_WINDOWS:
@@ -48,13 +157,11 @@ def find_chrome() -> Path:
 
 
 CHROME = find_chrome()
-BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/cinema?siteNo=0013"
-KST = ZoneInfo("Asia/Seoul")
-SHOWS = [(19, "10:05"), (19, "13:10")]
-SEAT_RE = re.compile(r"^([F-J])(\d{1,2})$")
-# Each showtime switch waits a random 0.5~1.2 s (not a fixed interval).
-SWITCH_INTERVAL_RANGE = (0.5, 1.2)
-LAST_REPORT: dict[str, tuple[str, float]] = {}
+DETACH = (
+    {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+    if IS_WINDOWS
+    else {"start_new_session": True}
+)
 
 
 def log(message: str) -> None:
@@ -97,13 +204,6 @@ def connect_chrome() -> webdriver.Chrome:
     return webdriver.Chrome(options=options)
 
 
-DETACH = (
-    {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
-    if IS_WINDOWS
-    else {"start_new_session": True}
-)
-
-
 def notify(message: str) -> None:
     log(message)
     if IS_WINDOWS:
@@ -115,13 +215,13 @@ def notify(message: str) -> None:
             for _ in range(3):
                 winsound.Beep(1500, 300)
             # MB_TOPMOST | MB_SETFOREGROUND | MB_ICONEXCLAMATION
-            ctypes.windll.user32.MessageBoxW(None, message, "CGV 듄 좌석", 0x40000 | 0x10000 | 0x30)
+            ctypes.windll.user32.MessageBoxW(None, message, "CGV 좌석", 0x40000 | 0x10000 | 0x30)
 
         threading.Thread(target=alert, daemon=True).start()
         return
     try:
         subprocess.run(
-            ["osascript", "-e", f'display notification "{message}" with title "CGV 듄 좌석"'],
+            ["osascript", "-e", f'display notification "{message}" with title "CGV 좌석"'],
             timeout=5,
             check=False,
             capture_output=True,
@@ -146,19 +246,23 @@ def wait_for(driver: webdriver.Chrome, condition, seconds: int = 15):
     return WebDriverWait(driver, seconds, poll_frequency=0.05).until(condition)
 
 
+def body_text(driver: webdriver.Chrome) -> str:
+    return driver.find_element(By.TAG_NAME, "body").text
+
+
 def is_blocked(driver: webdriver.Chrome) -> bool:
-    body = driver.find_element(By.TAG_NAME, "body").text
+    body = body_text(driver)
     return "비정상적으로 CGV에 접속" in body or "이용이 제한되었어요" in body
 
 
 def wait_for_login(driver: webdriver.Chrome) -> None:
-    driver.get(BOOKING_URL)
-    if "로그아웃" in driver.find_element(By.TAG_NAME, "body").text:
+    driver.get(CFG.booking_url)
+    if "로그아웃" in body_text(driver):
         return
     log("Please log in to CGV in this Chrome window. Waiting for login...")
     while True:
         try:
-            if "로그아웃" in driver.find_element(By.TAG_NAME, "body").text:
+            if "로그아웃" in body_text(driver):
                 log("CGV login detected")
                 return
         except WebDriverException:
@@ -166,61 +270,84 @@ def wait_for_login(driver: webdriver.Chrome) -> None:
         time.sleep(2)
 
 
-def choose_date(driver: webdriver.Chrome, day: int) -> None:
-    driver.get(BOOKING_URL)
-    if "로그아웃" not in driver.find_element(By.TAG_NAME, "body").text:
+# ---------------------------------------------------------------- navigation
+
+def choose_date(driver: webdriver.Chrome) -> None:
+    driver.get(CFG.booking_url)
+    if "로그아웃" not in body_text(driver):
         notify("CGV login expired. Log in again in the open Chrome window.")
         wait_for_login(driver)
-        driver.get(BOOKING_URL)
+        driver.get(CFG.booking_url)
     selector = (
         f"//button[.//span[contains(@class,'dayScroll_number') "
-        f"and normalize-space()='{day}']]"
+        f"and normalize-space()='{CFG.show_date.day}']]"
     )
     candidates = wait_for(driver, lambda d: d.find_elements(By.XPATH, selector), seconds=25)
     if is_blocked(driver):
         raise RuntimeError("CGV access restriction appeared; stopping")
     click(driver, candidates[0])
-    wait_for(driver, lambda d: "듄-파트 3" in d.find_element(By.TAG_NAME, "body").text)
+    try:
+        wait_for(driver, lambda d: CFG.movie in body_text(d))
+    except TimeoutException:
+        raise ConfigError(
+            f"'{CFG.movie}' not listed at {CFG.cinema} on {CFG.show_date}; check config.toml"
+        ) from None
+
+
+# On the cinema page every movie's showtimes are listed. For the requested
+# start time, pick the enabled button whose closest enclosing block mentions
+# the configured movie title (that block is the movie's own section).
+FIND_SHOWTIME_JS = r"""
+const [start, movie, filter] = arguments;
+let best = null, bestDepth = Infinity;
+for (const s of document.querySelectorAll("span[class*='screenInfo_start']")) {
+  if (s.textContent.trim() !== start) continue;
+  const b = s.closest('button');
+  if (!b || b.getAttribute('aria-disabled') !== 'false') continue;
+  if (filter && !b.textContent.includes(filter)) continue;
+  let el = b, depth = 0;
+  while (el && !(el.textContent || '').includes(movie)) { el = el.parentElement; depth++; }
+  if (el && depth < bestDepth) { best = b; bestDepth = depth; }
+}
+return best;
+"""
 
 
 def open_show(driver: webdriver.Chrome, start: str) -> None:
-    buttons = wait_for(
-        driver,
-        lambda d: d.find_elements(
-            By.XPATH,
-            f"//span[contains(@class,'screenInfo_start') and normalize-space()='{start}']/ancestor::button[1]",
-        ),
-    )
-    # The Yongsan IMAX has 624 seats. Require this as well as the movie/date
-    # verification below to avoid selecting a standard or 4DX screening.
-    candidates = [b for b in buttons if "624석" in b.text and b.get_attribute("aria-disabled") == "false"]
-    if not candidates:
-        raise RuntimeError(f"{start} IMAX show is unavailable")
-    click(driver, candidates[0])
+    try:
+        button = wait_for(
+            driver,
+            lambda d: d.execute_script(FIND_SHOWTIME_JS, start, CFG.movie, CFG.showtime_filter),
+        )
+    except TimeoutException:
+        raise ConfigError(f"{CFG.movie} {start} show is unavailable (check times / showtime_filter)") from None
+    click(driver, button)
     wait_for(driver, lambda d: "/cnm/selectVisitorCnt" in d.current_url)
     wait_for(driver, lambda d: d.find_elements(By.CSS_SELECTOR, "button[class*='seatMap_seatNumber']"))
 
 
-def check_context(driver: webdriver.Chrome, day: int, start: str) -> None:
-    body = driver.find_element(By.TAG_NAME, "body").text
-    required = ("듄-파트 3(IMAX LASER 2D)", f"2026.12.{day:02d}", "용산아이파크몰 IMAX관")
-    if any(value not in body for value in required):
-        raise RuntimeError(f"Unexpected movie, cinema or date for Dec {day}: {body[:350]!r}")
+def on_right_page(driver: webdriver.Chrome) -> bool:
+    if "/cnm/selectVisitorCnt" not in driver.current_url:
+        return False
+    body = body_text(driver)
+    return all(value in body for value in CFG.page_texts)
+
+
+def check_context(driver: webdriver.Chrome, start: str) -> None:
+    body = body_text(driver)
+    missing = [value for value in CFG.page_texts if value not in body]
+    if missing:
+        raise RuntimeError(f"Unexpected movie, cinema or date (missing {missing}): {body[:350]!r}")
     button = driver.find_element(By.CSS_SELECTOR, f"button[aria-label^='상영 시간 {start}부터']")
     if button.get_attribute("aria-pressed") != "true":
         raise RuntimeError(f"Unexpected active showtime; expected {start}")
 
 
-def ensure_seat_page(driver: webdriver.Chrome, day: int) -> None:
-    if "/cnm/selectVisitorCnt" in driver.current_url:
-        body = driver.find_element(By.TAG_NAME, "body").text
-        if all(
-            value in body
-            for value in ("듄-파트 3(IMAX LASER 2D)", f"2026.12.{day:02d}", "용산아이파크몰 IMAX관")
-        ):
-            return
-    choose_date(driver, day)
-    open_show(driver, SHOWS[0][1])
+def ensure_seat_page(driver: webdriver.Chrome, opener: str) -> None:
+    if on_right_page(driver):
+        return
+    choose_date(driver)
+    open_show(driver, opener)
 
 
 def switch_show(driver: webdriver.Chrome, start: str) -> bool:
@@ -236,6 +363,36 @@ def switch_show(driver: webdriver.Chrome, start: str) -> bool:
         )
         return True
     return False
+
+
+# With a single show left there is nothing to alternate with, and the seat
+# map only reloads on a showtime switch. Briefly select any other enabled
+# showtime so that switching back reloads the target's seats.
+BOUNCE_JS = r"""
+const start = arguments[0];
+const other = [...document.querySelectorAll('button[aria-label^="상영 시간"]')].find(b =>
+  !b.getAttribute('aria-label').startsWith('상영 시간 ' + start + '부터')
+  && b.getAttribute('aria-pressed') !== 'true'
+  && b.getAttribute('aria-disabled') !== 'true' && !b.disabled);
+if (!other) return null;
+other.click();
+return other.getAttribute('aria-label');
+"""
+
+
+def bounce_away(driver: webdriver.Chrome, start: str) -> None:
+    label = driver.execute_script(BOUNCE_JS, start)
+    if label is None:
+        # No other showtime to borrow: reload the page instead. ensure_seat_page
+        # will reopen the show if the reload loses the booking state.
+        driver.refresh()
+        return
+    selector = f'button[aria-label="{label}"]'
+    wait_for(
+        driver,
+        lambda d: d.find_element(By.CSS_SELECTOR, selector).get_attribute("aria-pressed") == "true",
+        seconds=5,
+    )
 
 
 # A showtime switch always resets the count, so click 일반 1명 blindly in a
@@ -260,6 +417,16 @@ def choose_adult_one(driver: webdriver.Chrome) -> None:
         click(driver, button)
 
 
+# ---------------------------------------------------------------- seats
+
+SEAT_RE = re.compile(r"^([A-Z])(\d{1,3})$")
+
+
+def is_target(label: str) -> bool:
+    m = SEAT_RE.fullmatch(label)
+    return bool(m) and m.group(1) in CFG.rows and CFG.numbers[0] <= int(m.group(2)) <= CFG.numbers[1]
+
+
 def mini_snapshot(driver: webdriver.Chrome, start: str) -> list[str] | None:
     """Return white target seats only when the mini map matches the active show."""
     data = driver.execute_script(
@@ -278,11 +445,7 @@ def mini_snapshot(driver: webdriver.Chrome, start: str) -> list[str] | None:
         return None
     if data["remaining"] is None or len(data["free"]) != data["remaining"]:
         return None
-    return [
-        label
-        for label in data["free"]
-        if (match := SEAT_RE.fullmatch(label)) and 16 <= int(match.group(2)) <= 29
-    ]
+    return [label for label in data["free"] if is_target(label)]
 
 
 def white_target_seats(driver: webdriver.Chrome, start: str) -> list[str]:
@@ -294,21 +457,26 @@ def white_target_seats(driver: webdriver.Chrome, start: str) -> list[str]:
 
 
 def seat_rank(label: str) -> tuple[int, float, int]:
-    """Lower is better: G/H rows first, then closest to the centre (22.5),
-    then H before G. Outside G~H, nearer rows win (F/I before J)."""
+    """Lower is better: preferred rows first (in their listed order as the
+    final tie-break), then closest to the centre number. Outside the preferred
+    rows, rows nearer to them win."""
     row, number = label[0], int(label[1:])
-    if row in "GH":
+    pref = CFG.preferred_rows
+    if not pref or row in pref:
         row_tier = 0
     else:
-        row_tier = min(abs(ord(row) - ord("G")), abs(ord(row) - ord("H")))
-    return (row_tier, abs(number - 22.5), 0 if row == "H" else 1)
+        row_tier = min(abs(ord(row) - ord(p)) for p in pref)
+    order = pref.index(row) if row in pref else len(pref)
+    return (row_tier, abs(number - CFG.center), order)
 
 
-def show_is_future(day: int, start: str) -> bool:
-    now = datetime.now(KST)
-    start_at = datetime(2026, 12, day, int(start[:2]), int(start[3:]), tzinfo=KST)
-    return now < start_at
+def show_is_future(start: str) -> bool:
+    d = CFG.show_date
+    start_at = datetime(d.year, d.month, d.day, int(start[:2]), int(start[3:]), tzinfo=KST)
+    return datetime.now(KST) < start_at
 
+
+# ---------------------------------------------------------------- grab
 
 # Runs the entire grab sequence inside the page, so there is no WebDriver
 # round trip between clicks. Each step fires the moment its button appears
@@ -365,137 +533,98 @@ const step = async (name, find, ms) => {
 """
 
 
-def select_and_advance(driver: webdriver.Chrome, day: int, start: str, seat: str) -> bool:
+def select_and_advance(driver: webdriver.Chrome, tag: str, seat: str) -> bool:
     # Context and seat colour were verified by scan_show a moment ago.
     driver.set_script_timeout(30)
     result = driver.execute_async_script(FAST_GRAB_JS, seat)
-    log(f"Dec {day} {start} {seat}: {result}")
+    log(f"{tag} {seat}: {result}")
     if not result["ok"]:
         if result["stage"] == "seat":
-            log(f"Dec {day} {start} {seat}: seat disappeared in detail map; continuing watch")
+            log(f"{tag} {seat}: seat disappeared in detail map; continuing watch")
             return False
         raise RuntimeError(f"Fast grab stopped at step {result['stage']}")
     wait_for(driver, lambda d: "/mpy/main" in d.current_url, seconds=10)
-    notify(f"Dec {day} {start} {seat}: seat held on payment screen. Pay manually in Chrome now.")
+    notify(f"{tag} {seat}: seat held on payment screen. Pay manually in Chrome now.")
     return True
 
 
-def select_and_advance_slow(driver: webdriver.Chrome, day: int, start: str, seat: str) -> bool:
-    """Original step-by-step Selenium version, kept for reference."""
-    check_context(driver, day, start)
-    choose_adult_one(driver)
-    if seat not in white_target_seats(driver, start):
-        log(f"Dec {day} {start} {seat}: seat disappeared before opening detail map")
-        return False
-
-    open_button = driver.find_element(By.CSS_SELECTOR, "[class*='cnms01520_seatSelectWrap'] button")
-    driver.execute_script("arguments[0].click()", open_button)
-    selector = f"//button[contains(@class,'seatMap_seatNumber')][.//span[normalize-space()='{seat}']]"
-    try:
-        buttons = wait_for(
-            driver,
-            lambda d: [b for b in d.find_elements(By.XPATH, selector) if b.is_enabled() and b.is_displayed()],
-            seconds=2,
-        )
-    except TimeoutException:
-        log(f"Dec {day} {start} {seat}: seat disappeared in detail map; continuing watch")
-        return False
-    driver.execute_script("arguments[0].click()", buttons[0])
-    log(f"Selected 2026-12-{day} {start} {seat}")
-
-    complete_buttons = wait_for(
-        driver,
-        lambda d: [b for b in d.find_elements(By.XPATH, "//button[normalize-space()='선택완료']") if b.is_displayed() and b.is_enabled()],
-        seconds=5,
-    )
-    driver.execute_script("arguments[0].click()", complete_buttons[0])
-    log(f"Clicked 선택완료 for {seat}")
-    price_buttons = wait_for(
-        driver,
-        lambda d: [
-            b
-            for b in d.find_elements(By.XPATH, "//button[contains(normalize-space(.),'결제하기')]")
-            if b.is_displayed() and b.is_enabled() and "원" in b.text
-        ],
-        seconds=8,
-    )
-    driver.execute_script("arguments[0].click()", price_buttons[0])
-    confirm_buttons = wait_for(
-        driver,
-        lambda d: [
-            b
-            for b in d.find_elements(By.XPATH, "//button[normalize-space()='결제하기']")
-            if b.is_displayed() and b.is_enabled()
-        ],
-        seconds=8,
-    )
-    driver.execute_script("arguments[0].click()", confirm_buttons[0])
-    wait_for(driver, lambda d: "/mpy/main" in d.current_url, seconds=10)
-    notify(f"Dec {day} {start} {seat}: seat held on payment screen. Pay manually in Chrome now.")
-    return True
-
-
-def scan_show(driver: webdriver.Chrome, day: int, start: str, dry_run: bool) -> bool:
-    ensure_seat_page(driver, day)
+def scan_show(driver: webdriver.Chrome, start: str, opener: str, dry_run: bool, bounce: bool = False) -> bool:
+    tag = f"{CFG.show_date:%m/%d} {start}"
+    ensure_seat_page(driver, opener)
+    if bounce:
+        bounce_away(driver, start)
+        ensure_seat_page(driver, opener)
     switched = switch_show(driver, start)
-    check_context(driver, day, start)
+    check_context(driver, start)
     if not dry_run:
         # Pre-select 일반 1명 while watching, so the grab script finds it
         # already pressed and goes straight to the seat map.
         try:
             if switched:
-                ok = driver.execute_script(CLICK_ADULT_ONE_JS)
-                if not ok:
+                if not driver.execute_script(CLICK_ADULT_ONE_JS):
                     raise RuntimeError("Adult ticket selector missing")
             else:
-                # Same show as before (e.g. only one show left): a blind click
-                # could toggle an existing selection, so check first.
+                # Same show as before: a blind click could toggle an existing
+                # selection, so check first.
                 choose_adult_one(driver)
         except (RuntimeError, NoSuchElementException, WebDriverException) as exc:
-            log(f"Dec {day} {start}: could not pre-select 일반 1명 ({type(exc).__name__}); grab will retry")
+            log(f"{tag}: could not pre-select 일반 1명 ({type(exc).__name__}); grab will retry")
     seats = sorted(set(white_target_seats(driver, start)), key=seat_rank)
     report = ", ".join(seats) if seats else "none"
-    key = f"{day} {start}"
-    previous, at = LAST_REPORT.get(key, ("", 0.0))
+    previous, at = LAST_REPORT.get(start, ("", 0.0))
     if dry_run or report != previous or time.monotonic() - at > 30:
-        log(f"Dec {day} {start}: white target seats {report}")
-        LAST_REPORT[key] = (report, time.monotonic())
+        log(f"{tag}: white target seats {report}")
+        LAST_REPORT[start] = (report, time.monotonic())
     if seats and not dry_run:
         seat = seats[0]
         try:
-            return select_and_advance(driver, day, start, seat)
+            return select_and_advance(driver, tag, seat)
         except (RuntimeError, TimeoutException, NoSuchElementException, WebDriverException) as exc:
             notify(
-                f"Dec {day} {start} {seat}: automation stopped at this seat. "
+                f"{tag} {seat}: automation stopped at this seat. "
                 f"Check Chrome and finish manually. ({type(exc).__name__})"
             )
             return True
     return False
 
 
+def describe() -> str:
+    pref = "/".join(CFG.preferred_rows) or "-"
+    return (
+        f"{CFG.cinema} {CFG.screen} (siteNo {CFG.site_no}) | {CFG.movie}"
+        f"{f' ({CFG.movie_format})' if CFG.movie_format else ''} | {CFG.show_date} {', '.join(CFG.times)} | "
+        f"rows {''.join(sorted(CFG.rows))} seats {CFG.numbers[0]}-{CFG.numbers[1]} "
+        f"(prefer {pref}, centre {CFG.center:g}) | interval {CFG.interval[0]:g}-{CFG.interval[1]:g}s"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--once", action="store_true", help="Check two shows once without selecting a seat")
+    parser.add_argument("--once", action="store_true", help="Check each show once without selecting a seat")
     args = parser.parse_args()
 
+    log(f"Watching: {describe()}")
     driver = connect_chrome()
     log("Chrome opened. CGV login will be checked in this separate profile.")
     try:
         wait_for_login(driver)
         while True:
-            if not any(show_is_future(day, start) for day, start in SHOWS):
+            active = [t for t in CFG.times if show_is_future(t)]
+            if not active:
                 log("All requested shows have started. Stopping.")
                 return 0
-            for day, start in SHOWS:
-                if not show_is_future(day, start):
-                    continue
+            single = len(active) == 1
+            for start in active:
                 started = time.monotonic()
                 try:
-                    if scan_show(driver, day, start, args.once):
+                    if scan_show(driver, start, active[0], args.once, bounce=single):
                         log("Checkout is open. Keeping Chrome available for manual payment.")
                         while driver.window_handles:
                             time.sleep(1)
                         return 0
+                except ConfigError as exc:
+                    notify(f"{exc}. Monitoring stopped; fix config.toml and restart.")
+                    return 3
                 except RuntimeError as exc:
                     log(str(exc))
                     if "access restriction" in str(exc):
@@ -504,16 +633,12 @@ def main() -> int:
                 except (TimeoutException, NoSuchElementException, WebDriverException) as exc:
                     log(f"Screen changed or failed to load: {type(exc).__name__}: {str(exc).splitlines()[0]}")
                 if not args.once:
-                    time.sleep(max(0, random.uniform(*SWITCH_INTERVAL_RANGE) - (time.monotonic() - started)))
+                    time.sleep(max(0, random.uniform(*CFG.interval) - (time.monotonic() - started)))
             if args.once:
                 return 0
     except KeyboardInterrupt:
         log("Stopped by user")
         return 130
-    finally:
-        # On success, leave the checkout tab visible for the user's payment.
-        # The browser stays open when Chrome's profile is reused later.
-        pass
 
 
 if __name__ == "__main__":
