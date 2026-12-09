@@ -1,0 +1,7 @@
+.venv/
+chrome-profile
+__pycache__/
+*.json
+*.log
+*.pid
+.DS_Store
