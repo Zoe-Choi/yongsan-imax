@@ -221,7 +221,8 @@ def ensure_seat_page(driver: webdriver.Chrome, day: int) -> None:
     open_show(driver, SHOWS[0][1])
 
 
-def switch_show(driver: webdriver.Chrome, start: str) -> None:
+def switch_show(driver: webdriver.Chrome, start: str) -> bool:
+    """Return True when the showtime was actually switched."""
     selector = f"button[aria-label^='상영 시간 {start}부터']"
     button = driver.find_element(By.CSS_SELECTOR, selector)
     if button.get_attribute("aria-pressed") != "true":
@@ -231,6 +232,20 @@ def switch_show(driver: webdriver.Chrome, start: str) -> None:
             driver,
             lambda d: d.find_element(By.CSS_SELECTOR, selector).get_attribute("aria-pressed") == "true",
         )
+        return True
+    return False
+
+
+# A showtime switch always resets the count, so click 일반 1명 blindly in a
+# single round trip without reading its state first.
+CLICK_ADULT_ONE_JS = """
+const g = [...document.querySelectorAll("[role='group'][class*='numberChoice_NumberWrap']")]
+  .find(g => g.textContent.includes('일반') && g.getClientRects().length);
+const b = g && g.querySelector("button[aria-label='1 선택']");
+if (!b) return false;
+b.click();
+return true;
+"""
 
 
 def choose_adult_one(driver: webdriver.Chrome) -> None:
@@ -420,13 +435,20 @@ def select_and_advance_slow(driver: webdriver.Chrome, day: int, start: str, seat
 
 def scan_show(driver: webdriver.Chrome, day: int, start: str, dry_run: bool) -> bool:
     ensure_seat_page(driver, day)
-    switch_show(driver, start)
+    switched = switch_show(driver, start)
     check_context(driver, day, start)
     if not dry_run:
         # Pre-select 일반 1명 while watching, so the grab script finds it
         # already pressed and goes straight to the seat map.
         try:
-            choose_adult_one(driver)
+            if switched:
+                ok = driver.execute_script(CLICK_ADULT_ONE_JS)
+                if not ok:
+                    raise RuntimeError("Adult ticket selector missing")
+            else:
+                # Same show as before (e.g. only one show left): a blind click
+                # could toggle an existing selection, so check first.
+                choose_adult_one(driver)
         except (RuntimeError, NoSuchElementException, WebDriverException) as exc:
             log(f"Dec {day} {start}: could not pre-select 일반 1명 ({type(exc).__name__}); grab will retry")
     seats = sorted(set(white_target_seats(driver, start)), key=seat_rank)
