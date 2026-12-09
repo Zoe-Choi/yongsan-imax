@@ -15,6 +15,9 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+if sys.version_info < (3, 15):
+    raise SystemExit(f"Python 3.15+ required (running {sys.version.split()[0]})")
+
 from selenium import webdriver
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
@@ -29,12 +32,26 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 ROOT = Path(__file__).parent
 PROFILE = ROOT / "chrome-profile"
-CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+IS_WINDOWS = sys.platform == "win32"
+
+
+def find_chrome() -> Path:
+    if not IS_WINDOWS:
+        return Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    import os
+
+    for base in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), os.environ.get("LOCALAPPDATA")):
+        if base and (path := Path(base) / "Google/Chrome/Application/chrome.exe").exists():
+            return path
+    raise RuntimeError("chrome.exe not found")
+
+
+CHROME = find_chrome()
 BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/cinema?siteNo=0013"
 KST = ZoneInfo("Asia/Seoul")
 SHOWS = [(19, "10:05"), (19, "13:10")]
 SEAT_RE = re.compile(r"^([F-J])(\d{1,2})$")
-SWITCH_INTERVAL_SECONDS = 2.0
+SWITCH_INTERVAL_SECONDS = 1.0
 LAST_REPORT: dict[str, tuple[str, float]] = {}
 
 
@@ -61,7 +78,7 @@ def connect_chrome() -> webdriver.Chrome:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
+            **DETACH,
         )
         for _ in range(100):
             if port_file.exists():
@@ -78,8 +95,28 @@ def connect_chrome() -> webdriver.Chrome:
     return webdriver.Chrome(options=options)
 
 
+DETACH = (
+    {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+    if IS_WINDOWS
+    else {"start_new_session": True}
+)
+
+
 def notify(message: str) -> None:
     log(message)
+    if IS_WINDOWS:
+        import ctypes
+        import threading
+        import winsound
+
+        def alert():
+            for _ in range(3):
+                winsound.Beep(1500, 300)
+            # MB_TOPMOST | MB_SETFOREGROUND | MB_ICONEXCLAMATION
+            ctypes.windll.user32.MessageBoxW(None, message, "CGV 듄 좌석", 0x40000 | 0x10000 | 0x30)
+
+        threading.Thread(target=alert, daemon=True).start()
+        return
     try:
         subprocess.run(
             ["osascript", "-e", f'display notification "{message}" with title "CGV 듄 좌석"'],
@@ -104,7 +141,7 @@ def click(driver: webdriver.Chrome, element) -> None:
 
 
 def wait_for(driver: webdriver.Chrome, condition, seconds: int = 15):
-    return WebDriverWait(driver, seconds, poll_frequency=0.25).until(condition)
+    return WebDriverWait(driver, seconds, poll_frequency=0.05).until(condition)
 
 
 def is_blocked(driver: webdriver.Chrome) -> bool:
@@ -239,9 +276,15 @@ def white_target_seats(driver: webdriver.Chrome, start: str) -> list[str]:
     return wait_for(driver, ready, seconds=3)["seats"]
 
 
-def seat_rank(label: str) -> tuple[float, float]:
+def seat_rank(label: str) -> tuple[int, float, int]:
+    """Lower is better: G/H rows first, then closest to the centre (22.5),
+    then H before G. Outside G~H, nearer rows win (F/I before J)."""
     row, number = label[0], int(label[1:])
-    return (abs(ord(row) - ord("H")), abs(number - 22.5))
+    if row in "GH":
+        row_tier = 0
+    else:
+        row_tier = min(abs(ord(row) - ord("G")), abs(ord(row) - ord("H")))
+    return (row_tier, abs(number - 22.5), 0 if row == "H" else 1)
 
 
 def show_is_future(day: int, start: str) -> bool:
@@ -250,7 +293,78 @@ def show_is_future(day: int, start: str) -> bool:
     return now < start_at
 
 
+# Runs the entire grab sequence inside the page, so there is no WebDriver
+# round trip between clicks. Each step fires the moment its button appears
+# (MutationObserver), with a 5 ms timer as a fallback.
+FAST_GRAB_JS = r"""
+const seat = arguments[0], done = arguments[arguments.length - 1];
+const t0 = performance.now(), log = [];
+const norm = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
+const usable = b => b && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+  && b.getClientRects().length > 0 && getComputedStyle(b).visibility !== 'hidden';
+const buttons = () => [...document.querySelectorAll('button')].filter(usable);
+const waitFor = (find, ms) => new Promise((resolve, reject) => {
+  let finished = false, timer;
+  const obs = new MutationObserver(check);
+  function check() {
+    if (finished) return;
+    let r = null; try { r = find(); } catch (e) {}
+    if (r) { finished = true; obs.disconnect(); clearTimeout(timer); resolve(r); }
+    else if (performance.now() - start > ms) { finished = true; obs.disconnect(); reject(new Error('timeout')); }
+    else timer = setTimeout(check, 5);
+  }
+  const start = performance.now();
+  obs.observe(document.documentElement, {subtree: true, childList: true, attributes: true, characterData: true});
+  check();
+});
+const step = async (name, find, ms) => {
+  let el;
+  try { el = await waitFor(find, ms); } catch (e) { throw {stage: name}; }
+  el.click();
+  log.push(name + '@' + Math.round(performance.now() - t0) + 'ms');
+  return el;
+};
+(async () => {
+  // 일반 1명
+  const group = [...document.querySelectorAll("[role='group'][class*='numberChoice_NumberWrap']")]
+    .find(g => g.textContent.includes('일반') && g.getClientRects().length);
+  const one = group && group.querySelector("button[aria-label='1 선택']");
+  if (!one) throw {stage: 'adult'};
+  if (one.getAttribute('aria-pressed') !== 'true') {
+    one.click();
+    await waitFor(() => one.getAttribute('aria-pressed') === 'true', 1500).catch(() => {});
+  }
+  await step('open', () => {
+    const b = document.querySelector("[class*='cnms01520_seatSelectWrap'] button");
+    return usable(b) && b;
+  }, 1500);
+  await step('seat', () => buttons().find(b => String(b.className).includes('seatMap_seatNumber')
+    && [...b.querySelectorAll('span')].some(s => s.textContent.trim() === seat)), 2000);
+  await step('선택완료', () => buttons().find(b => norm(b) === '선택완료'), 5000);
+  const price = await step('결제하기(금액)', () => buttons().find(b => norm(b).includes('결제하기') && norm(b).includes('원')), 8000);
+  await step('결제하기(확인)', () => buttons().find(b => b !== price && norm(b) === '결제하기'), 8000);
+  return {ok: true, log};
+})().then(done, e => done({ok: false, stage: e && e.stage || String(e), log}));
+"""
+
+
 def select_and_advance(driver: webdriver.Chrome, day: int, start: str, seat: str) -> bool:
+    # Context and seat colour were verified by scan_show a moment ago.
+    driver.set_script_timeout(30)
+    result = driver.execute_async_script(FAST_GRAB_JS, seat)
+    log(f"Dec {day} {start} {seat}: {result}")
+    if not result["ok"]:
+        if result["stage"] == "seat":
+            log(f"Dec {day} {start} {seat}: seat disappeared in detail map; continuing watch")
+            return False
+        raise RuntimeError(f"Fast grab stopped at step {result['stage']}")
+    wait_for(driver, lambda d: "/mpy/main" in d.current_url, seconds=10)
+    notify(f"Dec {day} {start} {seat}: seat held on payment screen. Pay manually in Chrome now.")
+    return True
+
+
+def select_and_advance_slow(driver: webdriver.Chrome, day: int, start: str, seat: str) -> bool:
+    """Original step-by-step Selenium version, kept for reference."""
     check_context(driver, day, start)
     choose_adult_one(driver)
     if seat not in white_target_seats(driver, start):
