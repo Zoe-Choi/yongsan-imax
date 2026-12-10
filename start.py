@@ -14,13 +14,18 @@ LOG_FILE = ROOT / "watch.log"
 IS_WINDOWS = sys.platform == "win32"
 
 
-def is_running(pid: int) -> bool:
-    if IS_WINDOWS:
-        # os.kill(pid, 0) would terminate the process on Windows.
+def is_watcher(pid: int) -> bool:
+    """True only if PID is a live python process. After a reboot Windows can
+    reuse the PID in a stale watch.pid for an unrelated process."""
+    if sys.platform == "win32":
         out = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, check=False
-        ).stdout
-        return str(pid) in out
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        if not out.startswith('"'):
+            return False
+        image = out.split('","')[0].strip('"').lower()
+        return image.startswith("python")
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -35,7 +40,7 @@ if PID_FILE.exists():
         pid = int(PID_FILE.read_text())
     except ValueError:
         pid = None
-    if pid and is_running(pid):
+    if pid and is_watcher(pid):
         print(f"Already running: PID {pid}. Log: {LOG_FILE}")
         raise SystemExit(0)
     PID_FILE.unlink(missing_ok=True)
