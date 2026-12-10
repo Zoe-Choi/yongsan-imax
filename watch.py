@@ -469,16 +469,35 @@ def mini_snapshot(driver: webdriver.Chrome, start: str) -> dict | None:
     )
     if not data["label"].startswith(f"상영 시간 {start}부터"):
         return None
-    if data["remaining"] is None or len(data["free"]) != data["remaining"]:
-        return None
+    data["consistent"] = data["remaining"] is not None and len(data["free"]) == data["remaining"]
     data["targets"] = [label for label in data["free"] if is_target(label)]
     return data
 
 
+# The strip's "N석 남음" usually equals the mini map's free seats, which
+# proves the map belongs to the active show. But while someone is mid-payment
+# their seats are held: the map shows them taken and the count does not, for
+# minutes. Requiring equality then blinds the watcher exactly when seats are
+# moving. So also accept a map that stays unchanged for STABLE_SECONDS.
+STABLE_SECONDS = 0.4
+
+
 def white_target_seats(driver: webdriver.Chrome, start: str) -> tuple[list[str], dict]:
+    first_seen: dict[str, object] = {}
+
     def ready(d):
         snap = mini_snapshot(d, start)
-        return {"snap": snap} if snap is not None else False
+        if snap is None:
+            return False
+        if snap["consistent"]:
+            return {"snap": snap}
+        key = tuple(sorted(snap["free"]))
+        if first_seen.get("key") != key:
+            first_seen.update(key=key, at=time.monotonic())
+            return False
+        if time.monotonic() - first_seen["at"] >= STABLE_SECONDS:
+            return {"snap": snap}
+        return False
 
     snap = wait_for(driver, ready, seconds=3)["snap"]
     return snap["targets"], snap
