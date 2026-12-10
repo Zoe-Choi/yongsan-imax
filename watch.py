@@ -255,14 +255,29 @@ def is_blocked(driver: webdriver.Chrome) -> bool:
     return "비정상적으로 CGV에 접속" in body or "이용이 제한되었어요" in body
 
 
+LOGGED_IN_JS = """
+return [...document.querySelectorAll('a,button')].some(e => e.textContent.trim() === '로그아웃');
+"""
+
+
+def is_logged_in(driver: webdriver.Chrome, seconds: float = 5) -> bool:
+    """The 로그아웃 button exists in the DOM when logged in, but the header is
+    often collapsed, so check the DOM rather than the visible text."""
+    try:
+        wait_for(driver, lambda d: d.execute_script(LOGGED_IN_JS), seconds=seconds)
+        return True
+    except TimeoutException:
+        return False
+
+
 def wait_for_login(driver: webdriver.Chrome) -> None:
     driver.get(CFG.booking_url)
-    if "로그아웃" in body_text(driver):
+    if is_logged_in(driver):
         return
     log("Please log in to CGV in this Chrome window. Waiting for login...")
     while True:
         try:
-            if "로그아웃" in body_text(driver):
+            if is_logged_in(driver, seconds=0.5):
                 log("CGV login detected")
                 return
         except WebDriverException:
@@ -274,13 +289,18 @@ def wait_for_login(driver: webdriver.Chrome) -> None:
 
 def choose_date(driver: webdriver.Chrome) -> None:
     driver.get(CFG.booking_url)
-    if "로그아웃" not in body_text(driver):
+    if not is_logged_in(driver):
         notify("CGV login expired. Log in again in the open Chrome window.")
         wait_for_login(driver)
         driver.get(CFG.booking_url)
+    # The date strip shows "19" for this month but "02" or "1.1" (month.day on
+    # the 1st) for next month's days, so accept every form.
+    d = CFG.show_date
+    labels = {str(d.day), f"{d.day:02d}", f"{d.month}.{d.day}"}
     selector = (
-        f"//button[.//span[contains(@class,'dayScroll_number') "
-        f"and normalize-space()='{CFG.show_date.day}']]"
+        "//button[.//span[contains(@class,'dayScroll_number') and ("
+        + " or ".join(f"normalize-space()='{x}'" for x in sorted(labels))
+        + ")]][not(@disabled)]"
     )
     candidates = wait_for(driver, lambda d: d.find_elements(By.XPATH, selector), seconds=25)
     if is_blocked(driver):

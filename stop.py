@@ -13,7 +13,7 @@ if not PID_FILE.exists():
 
 pid = int(PID_FILE.read_text())
 if sys.platform == "win32":
-    subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, check=False)
+    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False)
 else:
     try:
         os.kill(pid, signal.SIGTERM)
