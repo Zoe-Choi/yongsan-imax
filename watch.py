@@ -201,7 +201,22 @@ def connect_chrome() -> webdriver.Chrome:
         raise RuntimeError("Could not start a debuggable Chrome window")
     options = Options()
     options.debugger_address = f"127.0.0.1:{port}"
-    return webdriver.Chrome(options=options)
+    driver = webdriver.Chrome(options=options)
+    block_location_prompt(driver)
+    return driver
+
+
+def block_location_prompt(driver: webdriver.Chrome) -> None:
+    """CGV asks for location (nearby cinemas) on every visit; answer 'block'
+    for it up front so the prompt never appears. Not needed for booking."""
+    for origin in ("https://cgv.co.kr", "https://www.cgv.co.kr", "https://m.cgv.co.kr"):
+        try:
+            driver.execute_cdp_cmd(
+                "Browser.setPermission",
+                {"permission": {"name": "geolocation"}, "setting": "denied", "origin": origin},
+            )
+        except WebDriverException as exc:
+            log(f"Could not block location prompt for {origin}: {str(exc).splitlines()[0]}")
 
 
 def notify(message: str) -> None:
