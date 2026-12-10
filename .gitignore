@@ -5,3 +5,4 @@ __pycache__/
 *.log
 *.pid
 .DS_Store
+seat_history.csv

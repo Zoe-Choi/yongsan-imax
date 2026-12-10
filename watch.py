@@ -447,33 +447,94 @@ def is_target(label: str) -> bool:
     return bool(m) and m.group(1) in CFG.rows and CFG.numbers[0] <= int(m.group(2)) <= CFG.numbers[1]
 
 
-def mini_snapshot(driver: webdriver.Chrome, start: str) -> list[str] | None:
-    """Return white target seats only when the mini map matches the active show."""
+def mini_snapshot(driver: webdriver.Chrome, start: str) -> dict | None:
+    """Return the mini map's free seats only when it matches the active show,
+    plus every showtime's remaining-seat count from the showtime strip."""
     data = driver.execute_script(
         """
-        const active = [...document.querySelectorAll('button[aria-label^="상영 시간"]')]
-          .find(e => e.getAttribute('aria-pressed') === 'true');
+        const strip = [...document.querySelectorAll('button[aria-label^="상영 시간"]')];
+        const active = strip.find(e => e.getAttribute('aria-pressed') === 'true');
         const label = active?.getAttribute('aria-label') || '';
         const match = label.match(/(\\d+)석 남음/);
         const free = [...document.querySelectorAll('[class*="seatMainMap_seatNumber"]')]
           .filter(e => !String(e.className).includes('seatDisabled'))
           .map(e => e.textContent.trim());
-        return {label, remaining: match ? Number(match[1]) : null, free};
+        const counts = strip.map(b => {
+          const l = b.getAttribute('aria-label');
+          const t = l.match(/상영 시간 (\\d+:\\d+)부터/), n = l.match(/(\\d+)석 남음/);
+          return t && n ? [t[1], Number(n[1])] : null;
+        }).filter(Boolean);
+        return {label, remaining: match ? Number(match[1]) : null, free, counts};
         """
     )
     if not data["label"].startswith(f"상영 시간 {start}부터"):
         return None
     if data["remaining"] is None or len(data["free"]) != data["remaining"]:
         return None
-    return [label for label in data["free"] if is_target(label)]
+    data["targets"] = [label for label in data["free"] if is_target(label)]
+    return data
 
 
-def white_target_seats(driver: webdriver.Chrome, start: str) -> list[str]:
+def white_target_seats(driver: webdriver.Chrome, start: str) -> tuple[list[str], dict]:
     def ready(d):
-        seats = mini_snapshot(d, start)
-        return {"seats": seats} if seats is not None else False
+        snap = mini_snapshot(d, start)
+        return {"snap": snap} if snap is not None else False
 
-    return wait_for(driver, ready, seconds=3)["seats"]
+    snap = wait_for(driver, ready, seconds=3)["snap"]
+    return snap["targets"], snap
+
+
+# ---------------------------------------------------------------- history
+
+# Every free seat seen per showtime, and every showtime's remaining count,
+# so cancellations (seats appearing) and sales (seats disappearing) can be
+# reviewed later. Written to watch.log and seat_history.csv.
+HISTORY_FILE = ROOT / "seat_history.csv"
+SEEN_FREE: dict[str, set[str]] = {}
+SEEN_COUNTS: dict[str, int] = {}
+
+
+def history_row(show: str, event: str, detail: str) -> None:
+    new = not HISTORY_FILE.exists()
+    with HISTORY_FILE.open("a", encoding="utf-8-sig" if new else "utf-8") as f:
+        if new:
+            f.write("time,date,show,event,detail\n")
+        f.write(f"{datetime.now(KST):%Y-%m-%d %H:%M:%S},{CFG.show_date},{show},{event},{detail}\n")
+
+
+def record_history(start: str, snap: dict) -> None:
+    free = set(snap["free"])
+    previous = SEEN_FREE.get(start)
+    SEEN_FREE[start] = free
+    tag = f"{CFG.show_date:%m/%d} {start}"
+    if previous is None:
+        log(f"{tag}: free seats now ({len(free)}): {' '.join(sorted(free, key=seat_key)) or 'none'}")
+        history_row(start, "snapshot", " ".join(sorted(free, key=seat_key)))
+    else:
+        opened, taken = sorted(free - previous, key=seat_key), sorted(previous - free, key=seat_key)
+        if opened or taken:
+            change = " ".join([f"+{x}" for x in opened] + [f"-{x}" for x in taken])
+            log(f"{tag}: seats {change} (left {len(free)})")
+            for x in opened:
+                history_row(start, "opened", x)
+            for x in taken:
+                history_row(start, "taken", x)
+    changes = []
+    for time_, count in snap["counts"]:
+        before = SEEN_COUNTS.get(time_)
+        SEEN_COUNTS[time_] = count
+        if before is None:
+            history_row(time_, "count_start", str(count))
+        elif before != count:
+            changes.append(f"{time_} {before}->{count}")
+            history_row(time_, "count", f"{before}->{count}")
+    if changes:
+        log(f"{CFG.show_date:%m/%d} remaining counts changed: {', '.join(changes)}")
+
+
+def seat_key(label: str) -> tuple[str, int]:
+    m = SEAT_RE.fullmatch(label)
+    return (m.group(1), int(m.group(2))) if m else (label, 0)
 
 
 def seat_rank(label: str) -> tuple[int, float, int]:
@@ -589,16 +650,22 @@ def scan_show(driver: webdriver.Chrome, start: str, opener: str, dry_run: bool, 
                 choose_adult_one(driver)
         except (RuntimeError, NoSuchElementException, WebDriverException) as exc:
             log(f"{tag}: could not pre-select 일반 1명 ({type(exc).__name__}); grab will retry")
-    seats = sorted(set(white_target_seats(driver, start)), key=seat_rank)
+    targets, snap = white_target_seats(driver, start)
+    seats = sorted(set(targets), key=seat_rank)
     report = ", ".join(seats) if seats else "none"
     previous, at = LAST_REPORT.get(start, ("", 0.0))
     if dry_run or report != previous or time.monotonic() - at > 30:
         log(f"{tag}: white target seats {report}")
         LAST_REPORT[start] = (report, time.monotonic())
+    if not (seats and not dry_run):
+        record_history(start, snap)
     if seats and not dry_run:
         seat = seats[0]
         try:
-            return select_and_advance(driver, tag, seat)
+            # Grab first; bookkeeping only after the clicks.
+            grabbed = select_and_advance(driver, tag, seat)
+            record_history(start, snap)
+            return grabbed
         except (RuntimeError, TimeoutException, NoSuchElementException, WebDriverException) as exc:
             notify(
                 f"{tag} {seat}: automation stopped at this seat. "
