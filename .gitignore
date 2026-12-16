@@ -6,3 +6,4 @@ __pycache__/
 *.pid
 .DS_Store
 seat_history.csv
+telegram.toml

@@ -15,6 +15,7 @@ import sys
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -88,6 +89,7 @@ class Config:
     times: list[str]
     rows: set[str]
     numbers: tuple[int, int]
+    extra: tuple[tuple[frozenset[str], tuple[int, int]], ...]
     preferred_rows: list[str]
     center: float
     interval: tuple[float, float]
@@ -131,6 +133,10 @@ def load_config(path: Path = CONFIG_FILE) -> Config:
         times=sorted(dict.fromkeys(times)),
         rows=parse_rows(str(seats.get("rows", "A-Z"))),
         numbers=numbers,
+        extra=tuple(
+            (frozenset(parse_rows(str(z["rows"]))), parse_numbers(z["numbers"]))
+            for z in seats.get("extra", [])
+        ),
         preferred_rows=[str(r).strip().upper() for r in seats.get("preferred_rows", []) if str(r).strip()],
         center=float(center) if center else (numbers[0] + numbers[1]) / 2,
         interval=(min(interval), max(interval)),
@@ -219,8 +225,79 @@ def block_location_prompt(driver: webdriver.Chrome) -> None:
             log(f"Could not block location prompt for {origin}: {str(exc).splitlines()[0]}")
 
 
+TELEGRAM_FILE = ROOT / "telegram.toml"
+
+
+def telegram_settings() -> tuple[str, str] | None:
+    """(bot_token, chat_id) from telegram.toml. If chat_id is empty, take it
+    from the latest message sent to the bot and save it."""
+    if not TELEGRAM_FILE.exists():
+        return None
+    raw = tomllib.loads(TELEGRAM_FILE.read_text(encoding="utf-8"))
+    token, chat_id = str(raw.get("bot_token", "")).strip(), str(raw.get("chat_id", "")).strip()
+    if not token:
+        return None
+    if not chat_id:
+        import json
+
+        with urllib.request.urlopen(
+            f"https://api.telegram.org/bot{token}/getUpdates", timeout=10, context=_tls()
+        ) as resp:
+            updates = json.load(resp).get("result", [])
+        chats = [
+            (u.get("message") or u.get("edited_message") or {}).get("chat", {}).get("id")
+            for u in updates
+        ]
+        chats = [c for c in chats if c is not None]
+        if not chats:
+            return None
+        chat_id = str(chats[-1])
+        TELEGRAM_FILE.write_text(
+            TELEGRAM_FILE.read_text(encoding="utf-8").replace('chat_id = ""', f'chat_id = "{chat_id}"'),
+            encoding="utf-8",
+        )
+    return token, chat_id
+
+
+def _tls():
+    import ssl
+
+    # The office network re-signs HTTPS with its own CA; Python's strict X.509
+    # mode rejects that CA. The chain is still verified against the OS store.
+    ctx = ssl.create_default_context()
+    ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return ctx
+
+
+def send_telegram(message: str) -> bool:
+    import json
+    import urllib.parse
+
+    try:
+        settings = telegram_settings()
+        if settings is None:
+            log("Telegram: not configured (telegram.toml / chat_id missing)")
+            return False
+        token, chat_id = settings
+        data = urllib.parse.urlencode({"chat_id": chat_id, "text": message}).encode()
+        with urllib.request.urlopen(
+            f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=10, context=_tls()
+        ) as resp:
+            ok = json.load(resp).get("ok", False)
+        if not ok:
+            log("Telegram: send failed")
+        return ok
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        log(f"Telegram: send failed ({type(exc).__name__})")
+        return False
+
+
 def notify(message: str) -> None:
     log(message)
+    import threading
+
+    # Non-daemon so the message still goes out if the watcher exits right after.
+    threading.Thread(target=send_telegram, args=(f"[CGV 좌석] {message}",), daemon=False).start()
     if IS_WINDOWS:
         import ctypes
         import threading
@@ -459,7 +536,11 @@ SEAT_RE = re.compile(r"^([A-Z])(\d{1,3})$")
 
 def is_target(label: str) -> bool:
     m = SEAT_RE.fullmatch(label)
-    return bool(m) and m.group(1) in CFG.rows and CFG.numbers[0] <= int(m.group(2)) <= CFG.numbers[1]
+    if not m:
+        return False
+    row, number = m.group(1), int(m.group(2))
+    zones = ((CFG.rows, CFG.numbers), *CFG.extra)
+    return any(row in rows and lo <= number <= hi for rows, (lo, hi) in zones)
 
 
 def mini_snapshot(driver: webdriver.Chrome, start: str) -> dict | None:
@@ -571,18 +652,20 @@ def seat_key(label: str) -> tuple[str, int]:
     return (m.group(1), int(m.group(2))) if m else (label, 0)
 
 
-def seat_rank(label: str) -> tuple[int, float, int]:
-    """Lower is better: preferred rows first (in their listed order as the
-    final tie-break), then closest to the centre number. Outside the preferred
-    rows, rows nearer to them win."""
+def seat_rank(label: str) -> tuple[int, int, float, int]:
+    """Lower is better: seats in the main number range (centre block) before
+    seats only covered by seats.extra; then preferred rows first (in their
+    listed order as the final tie-break), then closest to the centre number.
+    Outside the preferred rows, rows nearer to them win."""
     row, number = label[0], int(label[1:])
+    side = 0 if CFG.numbers[0] <= number <= CFG.numbers[1] else 1
     pref = CFG.preferred_rows
     if not pref or row in pref:
         row_tier = 0
     else:
         row_tier = min(abs(ord(row) - ord(p)) for p in pref)
     order = pref.index(row) if row in pref else len(pref)
-    return (row_tier, abs(number - CFG.center), order)
+    return (side, row_tier, abs(number - CFG.center), order)
 
 
 def show_is_future(start: str) -> bool:
@@ -659,11 +742,13 @@ def select_and_advance(driver: webdriver.Chrome, tag: str, seat: str) -> bool:
             return False
         raise RuntimeError(f"Fast grab stopped at step {result['stage']}")
     wait_for(driver, lambda d: "/mpy/main" in d.current_url, seconds=10)
-    notify(f"{tag} {seat}: seat held on payment screen. Pay manually in Chrome now.")
+    notify(f"{tag} {seat} 좌석 잡음! 결제 화면 열림. 몇 분 안에 Chrome에서 바로 결제하세요.")
     return True
 
 
-def scan_show(driver: webdriver.Chrome, start: str, opener: str, dry_run: bool, bounce: bool = False) -> bool:
+def scan_show(driver: webdriver.Chrome, start: str, opener: str, dry_run: bool, bounce: bool = False) -> str | None:
+    """None: keep watching. 'held': seat held on the payment screen.
+    'manual': the grab stopped half-way; the user must take over."""
     tag = f"{CFG.show_date:%m/%d} {start}"
     ensure_seat_page(driver, opener)
     if bounce:
@@ -699,14 +784,52 @@ def scan_show(driver: webdriver.Chrome, start: str, opener: str, dry_run: bool, 
             # Grab first; bookkeeping only after the clicks.
             grabbed = select_and_advance(driver, tag, seat)
             record_history(start, snap)
-            return grabbed
+            return "held" if grabbed else None
         except (RuntimeError, TimeoutException, NoSuchElementException, WebDriverException) as exc:
             notify(
                 f"{tag} {seat}: automation stopped at this seat. "
                 f"Check Chrome and finish manually. ({type(exc).__name__})"
             )
-            return True
-    return False
+            return "manual"
+    return None
+
+
+# Words on the page that mean the booking went through.
+PAID_WORDS = ("예매완료", "예매 완료", "예매가 완료", "결제완료", "결제 완료", "결제가 완료")
+LAPSE_SECONDS = 3
+
+
+def wait_for_checkout(driver: webdriver.Chrome) -> bool:
+    """Wait on the payment screen. True: booking looks complete or Chrome was
+    closed, so stop. False: the hold lapsed unpaid (the tab left the /mpy/
+    payment pages without a completion message), so resume watching."""
+    log("Checkout is open. Waiting for manual payment; watching resumes if the hold lapses.")
+    left_at = None
+    while True:
+        try:
+            if not driver.window_handles:
+                return True
+            url = driver.current_url
+            host = urllib.parse.urlsplit(url).hostname or ""
+            if "/mpy/" in url or not host.endswith("cgv.co.kr"):
+                # Still paying, or on a card/PG page outside CGV: keep waiting.
+                left_at = None
+            else:
+                body = body_text(driver)
+                if any(w in body for w in PAID_WORDS):
+                    notify("결제 완료된 것 같아요. 감시를 종료합니다.")
+                    return True
+                left_at = left_at or time.monotonic()
+                if time.monotonic() - left_at >= LAPSE_SECONDS:
+                    notify("결제 없이 선점이 풀렸어요. 감시를 다시 시작합니다.")
+                    return False
+        except WebDriverException:
+            try:
+                if not driver.window_handles:
+                    return True
+            except WebDriverException:
+                return True
+        time.sleep(1)
 
 
 def describe() -> str:
@@ -715,7 +838,8 @@ def describe() -> str:
         f"{CFG.cinema} {CFG.screen} (siteNo {CFG.site_no}) | {CFG.movie}"
         f"{f' ({CFG.movie_format})' if CFG.movie_format else ''} | {CFG.show_date} {', '.join(CFG.times)} | "
         f"rows {''.join(sorted(CFG.rows))} seats {CFG.numbers[0]}-{CFG.numbers[1]} "
-        f"(prefer {pref}, centre {CFG.center:g}) | interval {CFG.interval[0]:g}-{CFG.interval[1]:g}s"
+        + "".join(f"+ rows {''.join(sorted(r))} seats {lo}-{hi} " for r, (lo, hi) in CFG.extra)
+        + f"(prefer {pref}, centre {CFG.center:g}) | interval {CFG.interval[0]:g}-{CFG.interval[1]:g}s"
     )
 
 
@@ -738,8 +862,13 @@ def main() -> int:
             for start in active:
                 started = time.monotonic()
                 try:
-                    if scan_show(driver, start, active[0], args.once, bounce=single):
-                        log("Checkout is open. Keeping Chrome available for manual payment.")
+                    outcome = scan_show(driver, start, active[0], args.once, bounce=single)
+                    if outcome == "held":
+                        if wait_for_checkout(driver):
+                            return 0
+                        break  # hold lapsed: start a fresh round of watching
+                    if outcome == "manual":
+                        log("Grab stopped half-way. Keeping Chrome available for manual completion.")
                         while driver.window_handles:
                             time.sleep(1)
                         return 0

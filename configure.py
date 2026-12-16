@@ -125,6 +125,12 @@ def main() -> int:
     imax = float(ask("회차 전환 최대 대기(초)", str(t.get("interval_max", 1.2)), check_float))
     imin, imax = min(imin, imax), max(imin, imax)
 
+    # Keep [[seats.extra]] zones (not asked here) when rewriting the file.
+    extra = "".join(
+        f'\n[[seats.extra]]\nrows = {q(str(z["rows"]))}\nnumbers = {q(str(z["numbers"]))}\n'
+        for z in st.get("extra", [])
+    )
+
     text = f"""# CGV 좌석 감시 설정. configure.bat 으로 다시 바꿀 수 있습니다.
 # 바꾼 뒤에는 stop.bat -> start.bat 으로 다시 시작해야 적용됩니다.
 
@@ -147,7 +153,7 @@ rows = {q(rows)}
 numbers = {q(numbers)}
 preferred_rows = [{", ".join(q(x) for x in pref_rows)}]
 center = {q(center)}
-
+{extra}
 [timing]
 interval_min = {imin:g}
 interval_max = {imax:g}
