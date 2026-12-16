@@ -778,23 +778,52 @@ performance.setResourceTimingBufferSize(1000);
 // check it and stop. Record its response body (fetch and XHR) for the log.
 const HOLD_API = 'seatTemp/seatTempPrmp';
 window.__holdResp = null;
-if (!window.__holdHooked) {
-  window.__holdHooked = true;
+if (!window.__holdHookV2) {
+  window.__holdHookV2 = true;
+  // Shape of the hold request for diagnosing rejections such as -401
+  // "필수값누락": header names with value lengths, and body fields that are
+  // empty. Never the values themselves (they include login tokens).
+  const bodyShape = b => {
+    try {
+      const o = JSON.parse(String(b));
+      const flat = (x, pre) => Object.entries(x || {}).flatMap(([k, v]) =>
+        v && typeof v === 'object' ? flat(v, pre + k + '.') : [[pre + k, v === null || v === '' ? 'EMPTY' : String(v).length]]);
+      return flat(o, '');
+    } catch (e) { return 'non-JSON body, length ' + String(b || '').length; }
+  };
+  window.__holdReq = null;
   const of = window.fetch;
   window.fetch = function (input, init) {
     const p = of.apply(this, arguments);
     const url = String(input && input.url || input);
-    if (url.includes(HOLD_API)) p.then(r => r.clone().text().then(t => {
-      window.__holdResp = {status: r.status, body: t.slice(0, 500)};
-    })).catch(() => {});
+    if (url.includes(HOLD_API)) {
+      try {
+        const h = new Headers(init && init.headers || (input && input.headers) || {});
+        window.__holdReq = {via: 'fetch', headers: [...h].map(([k, v]) => [k, v.length]), body: bodyShape(init && init.body)};
+      } catch (e) {}
+      p.then(r => r.clone().text().then(t => {
+        window.__holdResp = {status: r.status, body: t.slice(0, 500)};
+      })).catch(() => {});
+    }
     return p;
   };
-  const oo = XMLHttpRequest.prototype.open;
+  const oo = XMLHttpRequest.prototype.open, osh = XMLHttpRequest.prototype.setRequestHeader,
+    os = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (m, url) {
-    if (String(url).includes(HOLD_API)) this.addEventListener('loadend', () => {
+    this.__isHold = String(url).includes(HOLD_API);
+    this.__hdrs = [];
+    if (this.__isHold) this.addEventListener('loadend', () => {
       window.__holdResp = {status: this.status, body: String(this.responseText || '').slice(0, 500)};
     });
     return oo.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+    if (this.__isHold) this.__hdrs.push([k, String(v).length]);
+    return osh.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function (b) {
+    if (this.__isHold) window.__holdReq = {via: 'xhr', headers: this.__hdrs, body: bodyShape(b)};
+    return os.apply(this, arguments);
   };
 }
 const norm = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
@@ -853,7 +882,7 @@ const step = async (name, find, ms) => {
   if (hold && holdStatus && holdStatus !== 200) {
     await new Promise(r => setTimeout(r, 100));  // let the body arrive for the log
     const r = window.__holdResp || {};
-    throw {stage: 'hold', status: holdStatus, body: r.body};
+    throw {stage: 'hold', status: holdStatus, body: r.body, req: window.__holdReq};
   }
   await waitFor(() => performance.getEntriesByType('resource').some(e =>
     e.name.includes(READY_API) && e.startTime >= tPrice - 50 && e.responseEnd > 0), READY_MAX_MS)
@@ -865,8 +894,9 @@ const step = async (name, find, ms) => {
     .filter(e => e.name.includes('/api/') && e.startTime >= tPrice - 50)
     .map(e => [Math.round(e.startTime - tPrice), Math.round(e.responseEnd - tPrice), e.responseStatus, e.name.slice(0, 200)]);
   await step('결제하기(확인)', () => buttons().find(b => b !== price && norm(b) === '결제하기'), 8000);
-  return {ok: true, log, apis, pageAgeS: Math.round(t0 / 1000)};
-})().then(done, e => done({ok: false, stage: e && e.stage || String(e), status: e && e.status, body: e && e.body, log}));
+  return {ok: true, log, apis, pageAgeS: Math.round(t0 / 1000), req: window.__holdReq};
+})().then(done, e => done({ok: false, stage: e && e.stage || String(e), status: e && e.status, body: e && e.body,
+  req: e && e.req, log}));
 """
 
 
@@ -874,14 +904,22 @@ def select_and_advance(driver: webdriver.Chrome, tag: str, seat: str) -> bool:
     # Context and seat colour were verified by scan_show a moment ago.
     driver.set_script_timeout(30)
     result = driver.execute_async_script(FAST_GRAB_JS, seat)
-    log(f"{tag} {seat}: { {k: v for k, v in result.items() if k != 'apis'} }")
+    log(f"{tag} {seat}: { {k: v for k, v in result.items() if k not in ('apis', 'req')} }")
     if not result["ok"]:
         if result["stage"] == "seat":
             log(f"{tag} {seat}: seat disappeared in detail map; continuing watch")
             return False
         if result["stage"] == "hold":
-            notify(f"{tag} {seat}: CGV가 좌석 선점을 거절했어요 (HTTP {result.get('status')}, 다른 사람이 먼저 잡은 듯). 계속 감시합니다.")
+            import json
+
+            try:
+                reason = json.loads(result.get("body") or "{}").get("statusMessage") or "이유 없음"
+            except ValueError:
+                reason = "응답 해석 실패"
+            reason = reason.replace("<br />", " ")
+            notify(f"{tag} {seat}: CGV가 좌석 선점을 거절했어요 (HTTP {result.get('status')}: {reason}). 계속 감시합니다.")
             log(f"{tag} {seat}: hold response: {result.get('body')}")
+            log(f"{tag} {seat}: hold request shape (names/lengths only): {result.get('req')}")
             driver.get(CFG.booking_url)  # drop the half-open booking; next scan reopens the show
             return False
         raise RuntimeError(f"Fast grab stopped at step {result['stage']}")
