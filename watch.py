@@ -682,6 +682,11 @@ def show_is_future(start: str) -> bool:
 FAST_GRAB_JS = r"""
 const seat = arguments[0], done = arguments[arguments.length - 1];
 const t0 = performance.now(), log = [];
+const READY_API = 'searchSiteByPosiStoNo', READY_MAX_MS = 1500;
+// The watcher polls on one page for hours; Chrome's resource-timing buffer
+// stops at 250 entries, so READY_API would never be seen. Empty it first.
+performance.clearResourceTimings();
+performance.setResourceTimingBufferSize(1000);
 const norm = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
 const usable = b => b && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
   && b.getClientRects().length > 0 && getComputedStyle(b).visibility !== 'hidden';
@@ -725,6 +730,15 @@ const step = async (name, find, ms) => {
     && [...b.querySelectorAll('span')].some(s => s.textContent.trim() === seat)), 2000);
   await step('선택완료', () => buttons().find(b => norm(b) === '선택완료'), 5000);
   const price = await step('결제하기(금액)', () => buttons().find(b => norm(b).includes('결제하기') && norm(b).includes('원')), 8000);
+  // Clicking the confirm button immediately opens /mpy/main before the order's
+  // product info is loaded; the payment page then requests the payment-method
+  // list without bzplcTypCds/prdtypCds, gets HTTP 400 and shows
+  // "결제 수단을 불러올 수 없습니다". The price click starts a chain of API
+  // calls; wait until READY_API has answered (fallback: READY_MAX_MS).
+  const tPrice = performance.now();
+  await waitFor(() => performance.getEntriesByType('resource').some(e =>
+    e.name.includes(READY_API) && e.startTime >= tPrice - 50 && e.responseEnd > 0), READY_MAX_MS).catch(() => {});
+  log.push('ready@' + Math.round(performance.now() - t0) + 'ms');
   await step('결제하기(확인)', () => buttons().find(b => b !== price && norm(b) === '결제하기'), 8000);
   return {ok: true, log};
 })().then(done, e => done({ok: false, stage: e && e.stage || String(e), log}));
