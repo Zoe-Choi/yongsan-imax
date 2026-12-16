@@ -682,11 +682,36 @@ def show_is_future(start: str) -> bool:
 FAST_GRAB_JS = r"""
 const seat = arguments[0], done = arguments[arguments.length - 1];
 const t0 = performance.now(), log = [];
-const READY_API = 'searchSiteByPosiStoNo', READY_MAX_MS = 1500;
+// After READY_API answers, wait READY_EXTRA_MS more as a safety margin.
+const READY_API = 'searchSiteByPosiStoNo', READY_MAX_MS = 2500, READY_EXTRA_MS = 300;
 // The watcher polls on one page for hours; Chrome's resource-timing buffer
 // stops at 250 entries, so READY_API would never be seen. Empty it first.
 performance.clearResourceTimings();
 performance.setResourceTimingBufferSize(1000);
+// The seat hold (HOLD_API) can be refused (HTTP 422, e.g. someone else held
+// the seat first). The flow then stalls and the payment page loads broken, so
+// check it and stop. Record its response body (fetch and XHR) for the log.
+const HOLD_API = 'seatTemp/seatTempPrmp';
+window.__holdResp = null;
+if (!window.__holdHooked) {
+  window.__holdHooked = true;
+  const of = window.fetch;
+  window.fetch = function (input, init) {
+    const p = of.apply(this, arguments);
+    const url = String(input && input.url || input);
+    if (url.includes(HOLD_API)) p.then(r => r.clone().text().then(t => {
+      window.__holdResp = {status: r.status, body: t.slice(0, 500)};
+    })).catch(() => {});
+    return p;
+  };
+  const oo = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (m, url) {
+    if (String(url).includes(HOLD_API)) this.addEventListener('loadend', () => {
+      window.__holdResp = {status: this.status, body: String(this.responseText || '').slice(0, 500)};
+    });
+    return oo.apply(this, arguments);
+  };
+}
 const norm = e => (e.textContent || '').replace(/\s+/g, ' ').trim();
 const usable = b => b && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
   && b.getClientRects().length > 0 && getComputedStyle(b).visibility !== 'hidden';
@@ -736,12 +761,27 @@ const step = async (name, find, ms) => {
   // "결제 수단을 불러올 수 없습니다". The price click starts a chain of API
   // calls; wait until READY_API has answered (fallback: READY_MAX_MS).
   const tPrice = performance.now();
+  const hold = await waitFor(() => window.__holdResp || performance.getEntriesByType('resource').find(e =>
+    e.name.includes(HOLD_API) && e.startTime >= tPrice - 50 && e.responseEnd > 0), READY_MAX_MS).catch(() => null);
+  const holdStatus = hold && (hold.status !== undefined ? hold.status : hold.responseStatus);
+  log.push('hold:' + (hold ? holdStatus : 'none') + '@' + Math.round(performance.now() - t0) + 'ms');
+  if (hold && holdStatus && holdStatus !== 200) {
+    await new Promise(r => setTimeout(r, 100));  // let the body arrive for the log
+    const r = window.__holdResp || {};
+    throw {stage: 'hold', status: holdStatus, body: r.body};
+  }
   await waitFor(() => performance.getEntriesByType('resource').some(e =>
-    e.name.includes(READY_API) && e.startTime >= tPrice - 50 && e.responseEnd > 0), READY_MAX_MS).catch(() => {});
-  log.push('ready@' + Math.round(performance.now() - t0) + 'ms');
+    e.name.includes(READY_API) && e.startTime >= tPrice - 50 && e.responseEnd > 0), READY_MAX_MS)
+    .then(() => log.push('ready@' + Math.round(performance.now() - t0) + 'ms'),
+          () => log.push('ready-timeout@' + Math.round(performance.now() - t0) + 'ms'));
+  await new Promise(r => setTimeout(r, READY_EXTRA_MS));
+  // For failure reports: API calls the price click started (lost after navigation).
+  const apis = performance.getEntriesByType('resource')
+    .filter(e => e.name.includes('/api/') && e.startTime >= tPrice - 50)
+    .map(e => [Math.round(e.startTime - tPrice), Math.round(e.responseEnd - tPrice), e.responseStatus, e.name.slice(0, 200)]);
   await step('결제하기(확인)', () => buttons().find(b => b !== price && norm(b) === '결제하기'), 8000);
-  return {ok: true, log};
-})().then(done, e => done({ok: false, stage: e && e.stage || String(e), log}));
+  return {ok: true, log, apis, pageAgeS: Math.round(t0 / 1000)};
+})().then(done, e => done({ok: false, stage: e && e.stage || String(e), status: e && e.status, body: e && e.body, log}));
 """
 
 
@@ -749,15 +789,79 @@ def select_and_advance(driver: webdriver.Chrome, tag: str, seat: str) -> bool:
     # Context and seat colour were verified by scan_show a moment ago.
     driver.set_script_timeout(30)
     result = driver.execute_async_script(FAST_GRAB_JS, seat)
-    log(f"{tag} {seat}: {result}")
+    log(f"{tag} {seat}: { {k: v for k, v in result.items() if k != 'apis'} }")
     if not result["ok"]:
         if result["stage"] == "seat":
             log(f"{tag} {seat}: seat disappeared in detail map; continuing watch")
             return False
+        if result["stage"] == "hold":
+            notify(f"{tag} {seat}: CGV가 좌석 선점을 거절했어요 (HTTP {result.get('status')}, 다른 사람이 먼저 잡은 듯). 계속 감시합니다.")
+            log(f"{tag} {seat}: hold response: {result.get('body')}")
+            driver.get(CFG.booking_url)  # drop the half-open booking; next scan reopens the show
+            return False
         raise RuntimeError(f"Fast grab stopped at step {result['stage']}")
     wait_for(driver, lambda d: "/mpy/main" in d.current_url, seconds=10)
     notify(f"{tag} {seat} 좌석 잡음! 결제 화면 열림. 몇 분 안에 Chrome에서 바로 결제하세요.")
+    check_payment_page(driver, tag, seat, result)
     return True
+
+
+FAILURES_DIR = ROOT / "failures"
+PAYMD_ERROR_TEXT = "결제 수단을 불러올 수 없"
+
+PAYMENT_STATE_JS = r"""
+const e = performance.getEntriesByType('resource').find(e => e.name.includes('searchGroupedPaymdList'));
+return {
+  paymd: e ? [e.responseStatus, e.name] : null,
+  error: (document.body.innerText || '').includes(arguments[0]),
+};
+"""
+
+PAYMENT_DUMP_JS = r"""
+return performance.getEntriesByType('resource')
+  .filter(e => e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest')
+  .map(e => [Math.round(e.startTime), Math.round(e.responseEnd), e.responseStatus, e.name]);
+"""
+
+
+def check_payment_page(driver: webdriver.Chrome, tag: str, seat: str, grab: dict) -> None:
+    """Watch the payment page for ~10 s. If the payment-method list failed to
+    load, save what is needed to find out why under failures/<time>/."""
+    import json
+
+    state = None
+    deadline = time.monotonic() + 10
+    try:
+        while time.monotonic() < deadline:
+            state = driver.execute_script(PAYMENT_STATE_JS, PAYMD_ERROR_TEXT)
+            if state["error"] or state["paymd"]:
+                break
+            time.sleep(0.25)
+        ok = bool(state and state["paymd"] and state["paymd"][0] == 200 and not state["error"])
+        if ok:
+            log(f"{tag} {seat}: payment methods loaded")
+            return
+        time.sleep(1)  # let the error state settle before capturing
+        folder = FAILURES_DIR / datetime.now(KST).strftime("%Y%m%d-%H%M%S")
+        folder.mkdir(parents=True, exist_ok=True)
+        driver.save_screenshot(str(folder / "screen.png"))
+        (folder / "body.txt").write_text(body_text(driver), encoding="utf-8")
+        report = {
+            "show": tag,
+            "seat": seat,
+            "seat_page_age_s": grab.get("pageAgeS"),
+            "grab_log": grab.get("log"),
+            "payment_state": state,
+            "payment_url": driver.current_url,
+            "seat_page_apis_after_price_click": grab.get("apis"),
+            "payment_page_apis": driver.execute_script(PAYMENT_DUMP_JS),
+            "local_storage_keys": driver.execute_script("return Object.keys(localStorage)"),
+            "session_storage_keys": driver.execute_script("return Object.keys(sessionStorage)"),
+        }
+        (folder / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        notify(f"{tag} {seat}: 결제수단을 못 불러왔어요. 진단 자료 저장: {folder}")
+    except WebDriverException as exc:
+        log(f"{tag} {seat}: payment page check failed ({type(exc).__name__})")
 
 
 def scan_show(driver: webdriver.Chrome, start: str, opener: str, dry_run: bool, bounce: bool = False) -> str | None:
