@@ -578,6 +578,91 @@ def mini_snapshot(driver: webdriver.Chrome, start: str) -> dict | None:
 STABLE_SECONDS = 0.4
 
 
+# Faster and exact: read the seat-data response the page itself requests on
+# every showtime switch (no extra request). Its URL carries the show's
+# sequence number (scnSseq), so it can never be mixed up with another show,
+# and each seat says whether it is on sale (seatSaleYn). The mini map, by
+# contrast, may still show the previous show for a moment after a switch.
+SEAT_HOOK_JS = r"""
+if (!window.__seatHooked) {
+  window.__seatHooked = true;
+  window.__seatSeq = 0;
+  window.__seatResp = null;
+  const take = (url, text) => {
+    try {
+      const sseq = (String(url).match(/scnSseq=(\d+)/) || [])[1];
+      const items = JSON.parse(text).data.items;
+      const free = [];
+      for (const it of items) for (const s of it.seats)
+        if (s.seatSaleYn === 'Y') free.push(s.seatRowNm + s.seatNo);
+      window.__seatResp = {seq: ++window.__seatSeq, sseq, free};
+    } catch (e) {}
+  };
+  const of = window.fetch;
+  window.fetch = function (input) {
+    const p = of.apply(this, arguments);
+    const url = String(input && input.url || input);
+    if (url.includes('searchIfSeatData'))
+      p.then(r => r.ok && r.clone().text().then(t => take(url, t))).catch(() => {});
+    return p;
+  };
+  const oo = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (m, url) {
+    if (String(url).includes('searchIfSeatData'))
+      this.addEventListener('load', () => { if (this.status === 200) take(url, this.responseText); });
+    return oo.apply(this, arguments);
+  };
+}
+return window.__seatSeq;
+"""
+
+STRIP_COUNTS_JS = r"""
+return [...document.querySelectorAll('button[aria-label^="상영 시간"]')].map(b => {
+  const l = b.getAttribute('aria-label');
+  const t = l.match(/상영 시간 (\d+:\d+)부터/), n = l.match(/(\d+)석 남음/);
+  return t && n ? [t[1], Number(n[1])] : null;
+}).filter(Boolean);
+"""
+
+# showtime -> scnSseq, learned from the first response after switching to it.
+SHOW_SSEQ: dict[str, str] = {}
+
+
+def seat_seq(driver: webdriver.Chrome) -> int:
+    """Install the response hook (once per page) and return its counter."""
+    return driver.execute_script(SEAT_HOOK_JS)
+
+
+def api_target_seats(driver: webdriver.Chrome, start: str, after: int, learn: bool) -> tuple[list[str], dict] | None:
+    """Free seats from the first seat-data response for START that arrived
+    after counter AFTER. None if none came (caller falls back to the map)."""
+    known = SHOW_SSEQ.get(start)
+    if known is None and not learn:
+        return None
+
+    def ready(d):
+        r = d.execute_script("return window.__seatResp")
+        if not r or r["seq"] <= after:
+            return False
+        if known is not None and r["sseq"] != known:
+            return False
+        if known is None and r["sseq"] in SHOW_SSEQ.values():
+            return False  # belongs to another configured show
+        return r
+
+    try:
+        r = wait_for(driver, ready, seconds=3)
+    except TimeoutException:
+        return None
+    if known is None:
+        SHOW_SSEQ[start] = r["sseq"]
+        log(f"{start}: seat data is scnSseq={r['sseq']}")
+    counts = driver.execute_script(STRIP_COUNTS_JS)
+    snap = {"free": r["free"], "counts": counts, "consistent": True,
+            "targets": [s for s in r["free"] if is_target(s)], "source": "api"}
+    return snap["targets"], snap
+
+
 def white_target_seats(driver: webdriver.Chrome, start: str) -> tuple[list[str], dict]:
     first_seen: dict[str, object] = {}
 
@@ -870,8 +955,16 @@ def scan_show(driver: webdriver.Chrome, start: str, opener: str, dry_run: bool, 
     tag = f"{CFG.show_date:%m/%d} {start}"
     ensure_seat_page(driver, opener)
     if bounce:
+        before = seat_seq(driver)
         bounce_away(driver, start)
         ensure_seat_page(driver, opener)
+        # Let the other show's seat data arrive first, so the next response
+        # after switching back is this show's own.
+        try:
+            wait_for(driver, lambda d: d.execute_script("return window.__seatSeq || 0") > before, seconds=2)
+        except TimeoutException:
+            pass
+    after = seat_seq(driver)
     switched = switch_show(driver, start)
     check_context(driver, start)
     if not dry_run:
@@ -887,7 +980,13 @@ def scan_show(driver: webdriver.Chrome, start: str, opener: str, dry_run: bool, 
                 choose_adult_one(driver)
         except (RuntimeError, NoSuchElementException, WebDriverException) as exc:
             log(f"{tag}: could not pre-select 일반 1명 ({type(exc).__name__}); grab will retry")
-    targets, snap = white_target_seats(driver, start)
+    # Without a switch no new seat data is requested.
+    api = api_target_seats(driver, start, after, learn=True) if switched else None
+    if api is None:
+        targets, snap = white_target_seats(driver, start)
+        snap["source"] = "map"
+    else:
+        targets, snap = api
     seats = sorted(set(targets), key=seat_rank)
     report = ", ".join(seats) if seats else "none"
     previous, at = LAST_REPORT.get(start, ("", 0.0))
